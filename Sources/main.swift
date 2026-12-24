@@ -128,30 +128,17 @@ struct SelectionError: LocalizedError {
     init(_ m:String){message=m}
     var errorDescription:String? {message}
 }
-func selectPreset(_ p:Preset) throws {
+func selectPreset(_ p: Preset) throws {
     guard AXIsProcessTrusted() else { throw SelectionError("Enable ModelSlider in System Settings > Privacy & Security > Accessibility, then retry.") }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first else { throw SelectionError("Open ChatGPT first.") }
     let pid = app.processIdentifier
     let root = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(root, 0.5)
+    AXUIElementSetMessagingTimeout(root, 0.35)
     ensureFront(app)
-    guard let ref = attributeValue(root, kAXFocusedWindowAttribute) else { throw SelectionError("Bring the ChatGPT conversation into view and retry.") }
-    let win = ref as! AXUIElement
-    // The picker card and its submenu render inside the composer's group, so the
-    // search must be allowed there. A node budget keeps worst-case passes short.
-    var budget = 600
-    func find(_ node: AXUIElement, depth: Int = 0, matching: (String, String) -> Bool) -> AXUIElement? {
-        guard budget > 0 else { return nil }
-        budget -= 1
-        let role = axString(node, "AXRole")
-        let label = fullLabel(node)
-        if matching(role, label) { return node }
-        if depth >= 35 || role == "AXMenuBar" || label == "Chat history" { return nil }
-        for child in axChildren(node).reversed() {
-            if let found = find(child, depth: depth + 1, matching: matching) { return found }
-        }
-        return nil
+    guard isFrontmost(app), let ref = attributeValue(root, kAXFocusedWindowAttribute) else {
+        throw SelectionError("Bring the ChatGPT conversation into view and retry.")
     }
+    let win = ref as! AXUIElement
     func ancestors(_ el: AXUIElement, levels: Int) -> [AXUIElement] {
         var out: [AXUIElement] = []
         var cur = el
@@ -162,109 +149,145 @@ func selectPreset(_ p:Preset) throws {
         }
         return out
     }
-    func waitItem(_ name: String, timeout: Double = 0.8, seeds: [AXUIElement] = []) -> AXUIElement? {
-        let until = ProcessInfo.processInfo.systemUptime + timeout
-        let matches: (String, String) -> Bool = { role, label in
-            label.hasPrefix(name) && (role == "AXMenuItem" || name == "Power")
+    func find(_ seeds: [AXUIElement], matching: (String, String) -> Bool) -> AXUIElement? {
+        var remaining = 600
+        func visit(_ node: AXUIElement, _ depth: Int) -> AXUIElement? {
+            guard remaining > 0 else { return nil }
+            remaining -= 1
+            let role = axString(node, "AXRole")
+            let label = fullLabel(node)
+            if matching(role, label) { return node }
+            if depth >= 35 || role == "AXMenuBar" || label == "Chat history" { return nil }
+            for child in axChildren(node).reversed() {
+                if let found = visit(child, depth + 1) { return found }
+            }
+            return nil
         }
-        repeat {
-            // The card from the previous lookup is the fastest place to search.
-            for seed in seeds {
-                budget = 600
-                if let item = find(seed, matching: matches) { return item }
-            }
-            if let ref = attributeValue(root, kAXFocusedUIElementAttribute) {
-                let focused = ref as! AXUIElement
-                for el in [focused] + ancestors(focused, levels: 2) {
-                    budget = 600
-                    if let item = find(el, matching: matches) { return item }
-                }
-            }
-            budget = 600
-            if let item = find(win, matching: matches) { return item }
-            if timeout == 0 { return nil }
-            Thread.sleep(forTimeInterval: 0.04)
-        } while ProcessInfo.processInfo.systemUptime < until
+        for seed in seeds {
+            if let found = visit(seed, 0) { return found }
+        }
         return nil
     }
-    guard let picker = find(win, matching: { $0 == "AXPopUpButton" && ($1.hasPrefix("GPT-") || $1.hasPrefix("Default ")) }) else { throw SelectionError("Widen the ChatGPT window so the model picker is visible.") }
-    let model = norm(p.model)
-    let effort = norm(p.effort)
-    let goal = model + " " + effort
-    if fullLabel(picker) == goal { return }
-    let needsModel = !fullLabel(picker).hasPrefix(model + " ")
-    let firstControl = needsModel ? "Select model" : "Power"
-    var powerCard: AXUIElement?
-    var control = waitItem(firstControl, timeout: 0)
+    func picker() -> AXUIElement? {
+        find([win]) { $0 == "AXPopUpButton" && ($1.hasPrefix("GPT-") || $1.hasPrefix("Default ")) }
+    }
+    // The picker card is a group with a Cancel action. The focused element
+    // can be the power control or a model row inside that group.
+    func openCard() -> AXUIElement? {
+        guard let focused = attributeValue(root, kAXFocusedUIElementAttribute) else { return nil }
+        let el = focused as! AXUIElement
+        for node in [el] + ancestors(el, levels: 6) {
+            var names: CFArray?
+            if AXUIElementCopyActionNames(node, &names) == .success,
+               let actions = names as? [String], actions.contains(kAXCancelAction),
+               fullLabel(node).hasPrefix("GPT-") { return node }
+        }
+        return nil
+    }
+    func waitCard() -> AXUIElement? {
+        let end = ProcessInfo.processInfo.systemUptime + 0.7
+        repeat {
+            if let card = openCard() { return card }
+            Thread.sleep(forTimeInterval: 0.025)
+        } while ProcessInfo.processInfo.systemUptime < end
+        return nil
+    }
     func click(_ element: AXUIElement) throws {
         let point = centered(element)
         guard isFrontmost(app), topmostIsChat(point, pid: pid) else {
             throw SelectionError("Could not reach the ChatGPT picker.")
         }
         moveMouse(point)
-        Thread.sleep(forTimeInterval: 0.04)
         pressMouse(point)
-        Thread.sleep(forTimeInterval: 0.04)
+        Thread.sleep(forTimeInterval: 0.025)
         releaseMouse(point)
     }
-    if control == nil {
-        try click(picker)
-        control = waitItem(firstControl)
+    func waitControl(_ name: String, timeout: Double = 0.4) -> AXUIElement? {
+        let end = ProcessInfo.processInfo.systemUptime + timeout
+        repeat {
+            if let card = openCard(),
+               let item = find([card], matching: {
+                   $1 == name && ($0 == "AXMenuItem" || name == "Power")
+               }), topmostIsChat(centered(item), pid: pid) { return item }
+            Thread.sleep(forTimeInterval: 0.025)
+        } while ProcessInfo.processInfo.systemUptime < end
+        return nil
     }
-    if needsModel {
-        guard let select = control else {
-            escapeKey(pid); throw SelectionError("ChatGPT did not show Select model.")
-        }
-        try click(select)
-        let cardSeeds = [select] + ancestors(select, levels: 3)
-        guard let choice = waitItem(model, seeds: cardSeeds), fullLabel(choice) == model else {
-            escapeKey(pid); throw SelectionError("ChatGPT did not offer " + model + ".")
-        }
-        let result = AXUIElementPerformAction(choice, kAXPressAction as CFString)
-        guard result == .success else {
-            escapeKey(pid); throw SelectionError("ChatGPT could not select " + model + ".")
-        }
-        let deadline = ProcessInfo.processInfo.systemUptime + 2
-        while !fullLabel(picker).hasPrefix(model + " ") && ProcessInfo.processInfo.systemUptime < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        guard fullLabel(picker).hasPrefix(model + " ") else {
-            escapeKey(pid); throw SelectionError("ChatGPT did not confirm " + model + ".")
-        }
-        powerCard = cardSeeds.last ?? select
-    }
-    if fullLabel(picker) == goal { escapeKey(pid); return }
-    guard let power = needsModel ? waitItem("Power", seeds: [powerCard].compactMap { $0 }) : control else {
-        escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.")
-    }
+    let model = norm(p.model)
+    let effort = norm(p.effort)
+    let goal = model + " " + effort
     let levels = ["Light", "Medium", "High", "Extra High", "Max"]
-    guard let target = levels.firstIndex(of: effort) else {
-        escapeKey(pid); throw SelectionError("Check the reasoning level in Settings.")
+    guard let target = levels.firstIndex(of: effort) else { throw SelectionError("Check the reasoning level in Settings.") }
+    guard let initial = picker() else { throw SelectionError("Widen the ChatGPT window so the model picker is visible.") }
+    func closeCard() {
+        if let card = openCard() {
+            _ = AXUIElementPerformAction(card, kAXCancelAction as CFString)
+        }
     }
-    var pos = CGPoint.zero; var size = CGSize.zero
+    defer { closeCard() }
+    if fullLabel(initial) == goal { return }
+    // Reuse an already open card. Toggling its picker would close it.
+    if openCard() == nil {
+        try click(initial)
+        guard waitCard() != nil else { throw SelectionError("ChatGPT did not show the model picker.") }
+    }
+    if !fullLabel(initial).hasPrefix(model + " ") {
+        var choice = waitControl(model, timeout: 0)
+        if choice == nil {
+            guard let select = waitControl("Select model", timeout: 0.15) else {
+                throw SelectionError("ChatGPT did not show Select model.")
+            }
+            try click(select)
+            choice = waitControl(model)
+        }
+        guard let choice else { throw SelectionError("ChatGPT did not offer " + model + ".") }
+        guard AXUIElementPerformAction(choice, kAXPressAction as CFString) == .success else {
+            throw SelectionError("ChatGPT could not select " + model + ".")
+        }
+        let end = ProcessInfo.processInfo.systemUptime + 1
+        while !fullLabel(initial).hasPrefix(model + " ") && ProcessInfo.processInfo.systemUptime < end {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        guard fullLabel(initial).hasPrefix(model + " ") else {
+            throw SelectionError("ChatGPT did not confirm " + model + ".")
+        }
+    }
+    if fullLabel(initial) == goal { return }
+    var power = waitControl("Power", timeout: 0.15)
+    if power == nil {
+        // A model list can still be open when the requested model was already
+        // selected. Dismiss it before opening the power card again.
+        closeCard()
+        let end = ProcessInfo.processInfo.systemUptime + 0.3
+        while openCard() != nil && ProcessInfo.processInfo.systemUptime < end {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        if openCard() == nil {
+            guard let fresh = picker() else { throw SelectionError("ChatGPT did not show the model picker.") }
+            try click(fresh)
+            _ = waitCard()
+        }
+        power = waitControl("Power")
+    }
+    guard let power else { throw SelectionError("ChatGPT did not show the reasoning control.") }
+    var pos = CGPoint.zero
+    var size = CGSize.zero
     if let v = attributeValue(power, "AXPosition") { AXValueGetValue(v as! AXValue, .cgPoint, &pos) }
     if let v = attributeValue(power, "AXSize") { AXValueGetValue(v as! AXValue, .cgSize, &size) }
-    guard size.width > 30, size.height > 0 else {
-        escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning slider.")
-    }
+    guard size.width > 30, size.height > 0 else { throw SelectionError("ChatGPT did not show the reasoning slider.") }
     let inset = size.height / 2
     let point = CGPoint(x: pos.x + inset + (size.width - 2 * inset) * CGFloat(target) / CGFloat(levels.count - 1), y: pos.y + size.height / 2)
-    guard isFrontmost(app), topmostIsChat(point, pid: pid) else {
-        escapeKey(pid); throw SelectionError("Could not reach the reasoning slider.")
-    }
+    guard isFrontmost(app), topmostIsChat(point, pid: pid) else { throw SelectionError("Could not reach the reasoning slider.") }
     moveMouse(point)
-    Thread.sleep(forTimeInterval: 0.04)
     pressMouse(point)
-    Thread.sleep(forTimeInterval: 0.04)
+    Thread.sleep(forTimeInterval: 0.025)
     releaseMouse(point)
-    let deadline = ProcessInfo.processInfo.systemUptime + 1.5
-    while fullLabel(picker) != goal && ProcessInfo.processInfo.systemUptime < deadline {
-        Thread.sleep(forTimeInterval: 0.05)
+    let end = ProcessInfo.processInfo.systemUptime + 1
+    while fullLabel(initial) != goal && ProcessInfo.processInfo.systemUptime < end {
+        Thread.sleep(forTimeInterval: 0.025)
     }
-    let actual = fullLabel(picker)
-    escapeKey(pid)
+    let actual = fullLabel(initial)
     guard actual == goal else { throw SelectionError("ChatGPT shows " + actual + ". Check available levels.") }
-
 }
 
 // MARK: - State

@@ -23,3 +23,9 @@ The utility uses Accessibility controls in ChatGPT and verifies the selected mod
 2. Check its signing identity with `codesign -dr - build/ModelSlider.app`. The certificate and bundle identifier must match the previously authorized build. Do not replace the certificate between updates.
 3. In System Settings > Privacy & Security > Device Control and Data Access (called Accessibility on some macOS versions), check that the entry for this app is enabled. If the app reports that access is missing, remove the stale entry and add this exact app bundle again.
 4. Test a real change with a ChatGPT conversation and its model picker visible. Confirm both model and reasoning effort in ChatGPT itself, and check that the operation finishes promptly. A successful build, enabled permission switch, or slider label alone does not prove the selection worked.
+
+## Selection regression check
+
+With a conversation open in ChatGPT, select each preset using the slider. Check the model and reasoning level shown in the ChatGPT composer after each release. Include switches from Astra High back to Terra Low and from Sol Low to Sol Medium. Also open ChatGPT's Select model submenu before choosing a different slider preset. The selector should use the open card and finish without cycling through other models.
+
+The picker controls are found within the open card. If a future ChatGPT update changes that card, check the visible controls and update the selector before claiming the presets work. A slider label alone does not confirm the change.
