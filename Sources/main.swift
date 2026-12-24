@@ -219,40 +219,40 @@ func selectPreset(_ p: Preset) throws {
     let levels = ["Light", "Medium", "High", "Extra High", "Max"]
     guard let target = levels.firstIndex(of: effort) else { throw SelectionError("Check the reasoning level in Settings.") }
     guard let initial = picker() else { throw SelectionError("Widen the ChatGPT window so the model picker is visible.") }
+    func currentLabel() -> String { picker().map(fullLabel) ?? "" }
     func closeCard() {
         if let card = openCard() {
             _ = AXUIElementPerformAction(card, kAXCancelAction as CFString)
         }
     }
     defer { closeCard() }
-    if fullLabel(initial) == goal { return }
+    if currentLabel() == goal { return }
     // Reuse an already open card. Toggling its picker would close it.
     if openCard() == nil {
         try click(initial)
         guard waitCard() != nil else { throw SelectionError("ChatGPT did not show the model picker.") }
     }
-    if !fullLabel(initial).hasPrefix(model + " ") {
+    if !currentLabel().hasPrefix(model + " ") {
         var choice = waitControl(model, timeout: 0)
         if choice == nil {
             guard let select = waitControl("Select model", timeout: 0.15) else {
                 throw SelectionError("ChatGPT did not show Select model.")
             }
             try click(select)
+            Thread.sleep(forTimeInterval: 0.25)
             choice = waitControl(model)
         }
         guard let choice else { throw SelectionError("ChatGPT did not offer " + model + ".") }
-        guard AXUIElementPerformAction(choice, kAXPressAction as CFString) == .success else {
-            throw SelectionError("ChatGPT could not select " + model + ".")
-        }
+        try click(choice)
         let end = ProcessInfo.processInfo.systemUptime + 1
-        while !fullLabel(initial).hasPrefix(model + " ") && ProcessInfo.processInfo.systemUptime < end {
+        while !currentLabel().hasPrefix(model + " ") && ProcessInfo.processInfo.systemUptime < end {
             Thread.sleep(forTimeInterval: 0.025)
         }
-        guard fullLabel(initial).hasPrefix(model + " ") else {
+        guard currentLabel().hasPrefix(model + " ") else {
             throw SelectionError("ChatGPT did not confirm " + model + ".")
         }
     }
-    if fullLabel(initial) == goal { return }
+    if currentLabel() == goal { return }
     var power = waitControl("Power", timeout: 0.15)
     if power == nil {
         // A model list can still be open when the requested model was already
@@ -283,10 +283,10 @@ func selectPreset(_ p: Preset) throws {
     Thread.sleep(forTimeInterval: 0.025)
     releaseMouse(point)
     let end = ProcessInfo.processInfo.systemUptime + 1
-    while fullLabel(initial) != goal && ProcessInfo.processInfo.systemUptime < end {
+    while currentLabel() != goal && ProcessInfo.processInfo.systemUptime < end {
         Thread.sleep(forTimeInterval: 0.025)
     }
-    let actual = fullLabel(initial)
+    let actual = currentLabel()
     guard actual == goal else { throw SelectionError("ChatGPT shows " + actual + ". Check available levels.") }
 }
 
