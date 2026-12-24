@@ -365,5 +365,20 @@ struct ContentView: View {
 }
 @main struct ModelSliderApp: App {
     @StateObject private var state = Model()
+
+    init() {
+        let arguments = ProcessInfo.processInfo.arguments
+        if let index = arguments.firstIndex(of: "--accessibility-check"),
+           arguments.indices.contains(index + 1) {
+            let result = AXIsProcessTrusted() ? "granted" : "denied"
+            do {
+                try result.write(toFile: arguments[index + 1], atomically: true, encoding: .utf8)
+                exit(0)
+            } catch {
+                exit(1)
+            }
+        }
+    }
+
     var body: some Scene { WindowGroup { ContentView(state:state) }.windowResizability(.contentSize) }
 }

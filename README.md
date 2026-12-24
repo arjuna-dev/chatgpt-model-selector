@@ -19,7 +19,7 @@ The utility uses Accessibility controls in ChatGPT and verifies the selected mod
 
 ## Updating and checking a build
 
-1. Quit every running copy of ModelSlider before rebuilding. Run `./build.sh`, then open `build/ModelSlider.app` from this project.
+1. Run `./reload.sh`. It rebuilds with the existing signing identity, stops running copies, checks Accessibility from the signed app, and opens the exact build from this project. Keep only one launchable copy so macOS opens the intended bundle.
 2. Check its signing identity with `codesign -dr - build/ModelSlider.app`. The certificate and bundle identifier must match the previously authorized build. Do not replace the certificate between updates.
 3. In System Settings > Privacy & Security > Device Control and Data Access (called Accessibility on some macOS versions), check that the entry for this app is enabled. If the app reports that access is missing, remove the stale entry and add this exact app bundle again.
 4. Test a real change with a ChatGPT conversation and its model picker visible. Confirm both model and reasoning effort in ChatGPT itself, and check that the operation finishes promptly. A successful build, enabled permission switch, or slider label alone does not prove the selection worked.
