@@ -72,16 +72,16 @@ func centered(_ el: AXUIElement) -> CGPoint {
     return CGPoint(x: p.x + s.width/2, y: p.y + s.height/2)
 }
 func topmostIsChat(_ point: CGPoint, pid: pid_t) -> Bool {
+    // Picker popovers sit above layer 0, so judge the first visible window
+    // front to back and ignore nearly transparent overlays.
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
     let sorted = list.sorted { ($0[kCGWindowLayer as String] as? Int ?? 0) < ($1[kCGWindowLayer as String] as? Int ?? 0) }
     for info in sorted {
-        let layer = info[kCGWindowLayer as String] as? Int ?? 0
-        guard layer == 0 else { continue }
         guard let b = info[kCGWindowBounds as String] as? [String: CGFloat],
               let x=b["X"], let y=b["Y"], let w=b["Width"], let h=b["Height"] else { continue }
-        if CGRect(x:x,y:y,width:w,height:h).contains(point) {
-            return (info[kCGWindowOwnerPID as String] as? pid_t) == pid
-        }
+        guard CGRect(x:x,y:y,width:w,height:h).contains(point) else { continue }
+        if info[kCGWindowAlpha as String] as? CGFloat ?? 1 < 0.05 { continue }
+        return (info[kCGWindowOwnerPID as String] as? pid_t) == pid
     }
     return false
 }
@@ -145,36 +145,52 @@ func selectPreset(_ p:Preset) throws {
     ensureFront(app)
     guard let ref = attributeValue(root, kAXFocusedWindowAttribute) else { throw SelectionError("Bring the ChatGPT conversation into view and retry.") }
     let win = ref as! AXUIElement
-    func find(_ node: AXUIElement, depth: Int = 0, menuSearch: Bool = false, matching: (String, String) -> Bool) -> AXUIElement? {
+    // The picker card and its submenu render inside the composer's group, so the
+    // search must be allowed there. A node budget keeps worst-case passes short.
+    var budget = 600
+    func find(_ node: AXUIElement, depth: Int = 0, matching: (String, String) -> Bool) -> AXUIElement? {
+        guard budget > 0 else { return nil }
+        budget -= 1
         let role = axString(node, "AXRole")
         let label = fullLabel(node)
         if matching(role, label) { return node }
-        if depth >= 35 || role == "AXMenuBar" || label == "Chat history" || (menuSearch && label == "Conversation") { return nil }
-        let children = axChildren(node)
-        for child in (menuSearch ? Array(children.reversed()) : children) {
-            if let found = find(child, depth: depth + 1, menuSearch: menuSearch, matching: matching) { return found }
+        if depth >= 35 || role == "AXMenuBar" || label == "Chat history" { return nil }
+        for child in axChildren(node).reversed() {
+            if let found = find(child, depth: depth + 1, matching: matching) { return found }
         }
         return nil
     }
-    func waitItem(_ name: String, timeout: Double = 0.8) -> AXUIElement? {
+    func ancestors(_ el: AXUIElement, levels: Int) -> [AXUIElement] {
+        var out: [AXUIElement] = []
+        var cur = el
+        for _ in 0..<levels {
+            guard let parent = attributeValue(cur, "AXParent") else { break }
+            cur = parent as! AXUIElement
+            out.append(cur)
+        }
+        return out
+    }
+    func waitItem(_ name: String, timeout: Double = 0.8, seeds: [AXUIElement] = []) -> AXUIElement? {
         let until = ProcessInfo.processInfo.systemUptime + timeout
         let matches: (String, String) -> Bool = { role, label in
-            label == name && (role == "AXMenuItem" || name == "Power")
+            label.hasPrefix(name) && (role == "AXMenuItem" || name == "Power")
         }
         repeat {
+            // The card from the previous lookup is the fastest place to search.
+            for seed in seeds {
+                budget = 600
+                if let item = find(seed, matching: matches) { return item }
+            }
             if let ref = attributeValue(root, kAXFocusedUIElementAttribute) {
-                var current: AXUIElement? = (ref as! AXUIElement)
-                for _ in 0..<4 {
-                    guard let el = current else { break }
-                    if let item = find(el, menuSearch: true, matching: matches) { return item }
-                    current = attributeValue(el, kAXParentAttribute).map { $0 as! AXUIElement }
+                let focused = ref as! AXUIElement
+                for el in [focused] + ancestors(focused, levels: 2) {
+                    budget = 600
+                    if let item = find(el, matching: matches) { return item }
                 }
             }
-            // Electron can expose the picker as a separate popover outside the focused element's parents.
-            for window in axChildren(root) where axString(window, "AXRole") != "AXMenuBar" {
-                if let item = find(window, menuSearch: true, matching: matches) { return item }
-                if ProcessInfo.processInfo.systemUptime >= until { return nil }
-            }
+            budget = 600
+            if let item = find(win, matching: matches) { return item }
+            if timeout == 0 { return nil }
             Thread.sleep(forTimeInterval: 0.04)
         } while ProcessInfo.processInfo.systemUptime < until
         return nil
@@ -186,34 +202,44 @@ func selectPreset(_ p:Preset) throws {
     if fullLabel(picker) == goal { return }
     let needsModel = !fullLabel(picker).hasPrefix(model + " ")
     let firstControl = needsModel ? "Select model" : "Power"
+    var powerCard: AXUIElement?
     var control = waitItem(firstControl, timeout: 0)
-    if control == nil {
-        _ = AXUIElementPerformAction(picker, kAXPressAction as CFString)
-        control = waitItem(firstControl, timeout: 0.3)
+    func click(_ element: AXUIElement) throws {
+        let point = centered(element)
+        guard isFrontmost(app), topmostIsChat(point, pid: pid) else {
+            throw SelectionError("Could not reach the ChatGPT picker.")
+        }
+        moveMouse(point)
+        Thread.sleep(forTimeInterval: 0.04)
+        pressMouse(point)
+        Thread.sleep(forTimeInterval: 0.04)
+        releaseMouse(point)
     }
     if control == nil {
-        // AXPress can report success without opening the Electron picker.
-        // Close a partial popup before making one guarded click.
-        escapeKey(pid)
-        let point = centered(picker)
-        if isFrontmost(app), topmostIsChat(point, pid: pid) {
-            pressMouse(point)
-            releaseMouse(point)
-            control = waitItem(firstControl)
-        }
+        try click(picker)
+        control = waitItem(firstControl)
     }
     if needsModel {
         guard let select = control else {
             escapeKey(pid); throw SelectionError("ChatGPT did not show Select model.")
         }
-        guard AXUIElementPerformAction(select, kAXPressAction as CFString) == .success else {
-            escapeKey(pid); throw SelectionError("Could not open ChatGPT's Select model submenu.")
-        }
-        guard let choice = waitItem(model), AXUIElementPerformAction(choice, kAXPressAction as CFString) == .success else {
+        Thread.sleep(forTimeInterval: 0.1)
+        try click(select)
+        // The model list expands within the same card, so search from the
+        // card container and the submenu trigger.
+        let cardSeeds = [select] + ancestors(select, levels: 3)
+        guard let choice = waitItem(model, seeds: cardSeeds) else {
             escapeKey(pid); throw SelectionError("Check the model name in Settings. ChatGPT did not offer " + p.model + ".")
         }
+        Thread.sleep(forTimeInterval: 0.08)
+        try click(choice)
+        Thread.sleep(forTimeInterval: 0.15)
+        if fullLabel(picker) == goal { escapeKey(pid); return }
+        // The card stays open after choosing a model, so keep its container
+        // as the first place to look for the reasoning control.
+        powerCard = cardSeeds.last ?? select
     }
-    guard let power = needsModel ? waitItem("Power") : control else { escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.") }
+    guard let power = needsModel ? waitItem("Power", seeds: [powerCard].compactMap { $0 }) : control else { escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.") }
     _ = AXUIElementSetAttributeValue(power, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     let levels = ["Light", "Medium", "High", "Extra High", "Max"]
     let current = fullLabel(picker)
@@ -223,7 +249,7 @@ func selectPreset(_ p:Preset) throws {
     let direction: UInt16 = target < source ? 123 : 124
     for _ in 0..<abs(target - source) { postKey(pid, direction); Thread.sleep(forTimeInterval: 0.06) }
     Thread.sleep(forTimeInterval: 0.15)
-    let actual = fullLabel(picker)
+    let actual = fullLabel(picker).isEmpty ? (find(win, matching: { $0 == "AXPopUpButton" && ($1.hasPrefix("GPT-") || $1.hasPrefix("Default ")) }).map(fullLabel) ?? "") : fullLabel(picker)
     escapeKey(pid)
     guard actual == goal else { throw SelectionError("ChatGPT shows " + actual + ". Check available levels.") }
 }
@@ -405,6 +431,29 @@ struct ContentView: View {
                 exit(0)
             } catch {
                 exit(1)
+            }
+        }
+        // Headless test path: --select <preset index> --result <file>. It runs
+        // the same selection code the slider uses and reports the outcome.
+        if let i = arguments.firstIndex(of: "--select"), arguments.indices.contains(i + 1),
+           let r = arguments.firstIndex(of: "--result"), arguments.indices.contains(r + 1) {
+            let resultPath = arguments[r + 1]
+            DispatchQueue.global().async {
+                Thread.sleep(forTimeInterval: 0.8)
+                func report(_ text: String) -> Never {
+                    try? text.write(toFile: resultPath, atomically: true, encoding: .utf8)
+                    exit(0)
+                }
+                guard let idx = Int(arguments[i + 1]) else { report("ERROR: bad preset index") }
+                guard let data = UserDefaults.standard.data(forKey: "presets"),
+                      let presets = try? JSONDecoder().decode([Preset].self, from: data),
+                      presets.indices.contains(idx) else { report("ERROR: no preset \(idx)") }
+                do {
+                    try selectPreset(presets[idx])
+                    report("OK \(presets[idx].model) \(presets[idx].effort)")
+                } catch {
+                    report("ERROR: \(error.localizedDescription)")
+                }
             }
         }
     }
