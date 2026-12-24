@@ -156,18 +156,26 @@ func selectPreset(_ p:Preset) throws {
         return nil
     }
     func waitItem(_ name: String, timeout: Double = 0.8) -> AXUIElement? {
-        let until = Date().addingTimeInterval(timeout)
+        let until = ProcessInfo.processInfo.systemUptime + timeout
+        let matches: (String, String) -> Bool = { role, label in
+            label == name && (role == "AXMenuItem" || name == "Power")
+        }
         repeat {
             if let ref = attributeValue(root, kAXFocusedUIElementAttribute) {
                 var current: AXUIElement? = (ref as! AXUIElement)
                 for _ in 0..<4 {
                     guard let el = current else { break }
-                    if let item = find(el, matching: { $1 == name && (name == "Power" || $0 == "AXMenuItem") }) { return item }
+                    if let item = find(el, matching: matches) { return item }
                     current = attributeValue(el, kAXParentAttribute).map { $0 as! AXUIElement }
                 }
             }
+            // Electron can expose the picker as a separate popover outside the focused element's parents.
+            for window in axChildren(root) where axString(window, "AXRole") != "AXMenuBar" {
+                if let item = find(window, matching: matches) { return item }
+                if ProcessInfo.processInfo.systemUptime >= until { return nil }
+            }
             Thread.sleep(forTimeInterval: 0.04)
-        } while Date() < until
+        } while ProcessInfo.processInfo.systemUptime < until
         return nil
     }
     guard let picker = find(win, matching: { $0 == "AXPopUpButton" && ($1.hasPrefix("GPT-") || $1.hasPrefix("Default ")) }) else { throw SelectionError("Widen the ChatGPT window so the model picker is visible.") }
@@ -177,8 +185,11 @@ func selectPreset(_ p:Preset) throws {
     if fullLabel(picker) == goal { return }
     guard AXUIElementPerformAction(picker, kAXPressAction as CFString) == .success else { throw SelectionError("Could not open the ChatGPT model menu.") }
     if !fullLabel(picker).hasPrefix(model + " ") {
-        guard let select = waitItem("Select model"), AXUIElementPerformAction(select, kAXPressAction as CFString) == .success else {
+        guard let select = waitItem("Select model") else {
             escapeKey(pid); throw SelectionError("ChatGPT did not show Select model.")
+        }
+        guard AXUIElementPerformAction(select, kAXPressAction as CFString) == .success else {
+            escapeKey(pid); throw SelectionError("Could not open ChatGPT's Select model submenu.")
         }
         guard let choice = waitItem(model), AXUIElementPerformAction(choice, kAXPressAction as CFString) == .success else {
             escapeKey(pid); throw SelectionError("Check the model name in Settings. ChatGPT did not offer " + p.model + ".")
