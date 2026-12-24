@@ -17,6 +17,28 @@ let defaults: [Preset] = [
     .init(model:"GPT-6.3 Astra", effort:"High", score:"58", cost:"$2.390")
 ]
 
+// Codex keeps a local list of models. The desktop picker uses spaces where
+// some cache display names use a hyphen after the version number.
+struct CachedModel: Decodable {
+    struct Level: Decodable { let effort: String }
+    let display_name: String
+    let visibility: String?
+    let supported_reasoning_levels: [Level]?
+    var pickerName: String {
+        display_name.replacingOccurrences(of: #"(?<=\d)-(?=[A-Za-z])"#, with: " ", options: .regularExpression)
+    }
+    var efforts: [String] {
+        let names = ["low": "Light", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max"]
+        return (supported_reasoning_levels ?? []).compactMap { names[$0.effort] }
+    }
+}
+struct ModelCache: Decodable { let models: [CachedModel] }
+func readModelCache() -> [CachedModel] {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/models_cache.json")
+    guard let data = try? Data(contentsOf: url), let cache = try? JSONDecoder().decode(ModelCache.self, from: data) else { return [] }
+    return cache.models.filter { $0.visibility == "list" }
+}
+
 // MARK: - Accessibility helpers
 
 func attributeValue(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -115,243 +137,66 @@ struct SelectionError: LocalizedError {
     var errorDescription:String? {message}
 }
 func selectPreset(_ p:Preset) throws {
-    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
-    guard AXIsProcessTrustedWithOptions(options) else {throw SelectionError("Enable ModelSlider in System Settings > Privacy & Security > Accessibility, then retry.")}
-    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:"com.openai.codex").first else {throw SelectionError("Open ChatGPT first.")}
+    guard AXIsProcessTrusted() else { throw SelectionError("Enable ModelSlider in System Settings > Privacy & Security > Accessibility, then retry.") }
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first else { throw SelectionError("Open ChatGPT first.") }
     let pid = app.processIdentifier
     let root = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(root, 0.5)
     ensureFront(app)
-    guard let winRef = attributeValue(root, kAXFocusedWindowAttribute) else {throw SelectionError("Bring the ChatGPT conversation into view and retry.")}
-    let win = winRef as! AXUIElement
-
-    var picker: AXUIElement?
-    axWalk(win, 0) { el, role, lbl in
-        if picker == nil && role == "AXPopUpButton" && (lbl.hasPrefix("GPT-") || lbl.hasPrefix("Default ")) { picker = el }
-    }
-    guard let pickerEl = picker else {throw SelectionError("Widen the ChatGPT window so the model name is visible, then retry.")}
-    let pickerPoint = centered(pickerEl)
-
-    func currentLabel() -> String {
-        let direct = fullLabel(pickerEl)
-        if !direct.isEmpty { return direct }
-        var found = ""
-        axWalk(win, 0) { el, role, lbl in
-            if found.isEmpty && role == "AXPopUpButton" && lbl.hasPrefix("GPT-") { found = lbl }
+    guard let ref = attributeValue(root, kAXFocusedWindowAttribute) else { throw SelectionError("Bring the ChatGPT conversation into view and retry.") }
+    let win = ref as! AXUIElement
+    func find(_ node: AXUIElement, depth: Int = 0, matching: (String, String) -> Bool) -> AXUIElement? {
+        let role = axString(node, "AXRole")
+        let label = fullLabel(node)
+        if matching(role, label) { return node }
+        if depth >= 35 || role == "AXMenuBar" || label == "Chat history" { return nil }
+        for child in axChildren(node) {
+            if let found = find(child, depth: depth + 1, matching: matching) { return found }
         }
-        return found
-    }
-    func focusedInfo() -> (String, String) {
-        guard let ref = attributeValue(root, kAXFocusedUIElementAttribute) else { return ("(none)", "") }
-        let el = ref as! AXUIElement
-        return (axString(el,"AXRole"), fullLabel(el))
-    }
-    func menuItemsWalk() -> [String] {
-        var out: [String] = []
-        axWalk(root, 0) { el, role, lbl in
-            if role == "AXMenuItem" { out.append(lbl) }
-        }
-        return out
-    }
-    let topLabels: Set<String> = ["Fast", "Power", "Reset to default", "Select model"]
-    func menuItem(_ name: String) -> AXUIElement? {
-        var item: AXUIElement?
-        axWalk(root, 0) { el, role, lbl in
-            if item == nil && role == "AXMenuItem" && lbl == name { item = el }
-        }
-        return item
-    }
-    func pressItem(_ name: String) -> Bool {
-        guard isFrontmost(app), let item = menuItem(name) else { return false }
-        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
-    }
-
-    func waitForMenu(_ seconds: Double) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        repeat {
-            let info = focusedInfo()
-            if info.0 == "AXMenuItem" && topLabels.contains(info.1) { return true }
-            Thread.sleep(forTimeInterval: 0.03)
-        } while Date() < deadline
-        return menuItemsWalk().contains(where: {topLabels.contains($0)})
-    }
-    func waitFocusLeaves(_ label: String, _ seconds: Double) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        repeat {
-            let info = focusedInfo()
-            if info.0 == "AXMenuItem" && info.1 != label { return true }
-            Thread.sleep(forTimeInterval: 0.03)
-        } while Date() < deadline
-        return false
-    }
-    func waitFocusBack(_ seconds: Double) -> Bool {
-        let deadline = Date().addingTimeInterval(seconds)
-        repeat {
-            let info = focusedInfo()
-            if info.0 == "AXMenuItem" && topLabels.contains(info.1) { return true }
-            Thread.sleep(forTimeInterval: 0.03)
-        } while Date() < deadline
-        return false
-    }
-    func openMenu() -> Bool {
-        for _ in 1...4 {
-            if focusedInfo().0 == "AXMenuItem" {
-                escapeKey(pid)
-                let deadline = Date().addingTimeInterval(0.5)
-                while Date() < deadline && focusedInfo().0 == "AXMenuItem" {
-                    Thread.sleep(forTimeInterval: 0.03)
-                }
-            }
-            ensureFront(app)
-            guard isFrontmost(app) else { continue }
-            if waitForMenu(0.05) { return true }
-            if AXUIElementPerformAction(pickerEl, kAXPressAction as CFString) == .success,
-               waitForMenu(0.8) { return true }
-            guard topmostIsChat(pickerPoint, pid: pid) else { continue }
-            moveMouse(pickerPoint)
-            Thread.sleep(forTimeInterval: 0.05)
-            pressMouse(pickerPoint)
-            Thread.sleep(forTimeInterval: 0.1)
-            let away = CGPoint(x: max(pickerPoint.x - 150, 20), y: max(pickerPoint.y - 180, 60))
-            moveMouse(away)
-            Thread.sleep(forTimeInterval: 0.08)
-            releaseMouse(away)
-            if waitForMenu(1.2) { return true }
-        }
-        return false
-    }
-    func focusItem(_ name: String, steps: Int) -> Bool {
-        for _ in 0..<steps {
-            if focusedInfo().1 == name { return true }
-            if focusedInfo().0 != "AXMenuItem" { return false }
-            postKey(pid, 125)
-            Thread.sleep(forTimeInterval: 0.09)
-        }
-        return focusedInfo().1 == name
-    }
-    func focusPower() -> Bool {
-        if focusedInfo().1 == "Power" { return true }
-        for _ in 0..<4 {
-            postKey(pid, 125)
-            Thread.sleep(forTimeInterval: 0.09)
-            if focusedInfo().1 == "Power" { return true }
-            if focusedInfo().0 != "AXMenuItem" { return false }
-        }
-        for _ in 0..<4 {
-            postKey(pid, 126)
-            Thread.sleep(forTimeInterval: 0.09)
-            if focusedInfo().1 == "Power" { return true }
-            if focusedInfo().0 != "AXMenuItem" { return false }
-        }
-        return focusedInfo().1 == "Power"
-    }
-    func waitForLabelChange(from last: String, _ seconds: Double) -> String? {
-        let deadline = Date().addingTimeInterval(seconds)
-        repeat {
-            let now = currentLabel()
-            if now != last && !now.isEmpty { return now }
-            Thread.sleep(forTimeInterval: 0.03)
-        } while Date() < deadline
         return nil
     }
-    func setEffort(_ goal: String) -> Bool {
-        var last = currentLabel()
-        for _ in 0..<8 {
-            if last == goal { return true }
-            postKey(pid, 123)
-            guard let now = waitForLabelChange(from: last, 0.4) else { break }
-            last = now
-        }
-        for _ in 0..<8 {
-            if last == goal { return true }
-            postKey(pid, 124)
-            guard let now = waitForLabelChange(from: last, 0.4) else { return false }
-            last = now
-        }
-        return last == goal
+    func waitItem(_ name: String, timeout: Double = 0.8) -> AXUIElement? {
+        let until = Date().addingTimeInterval(timeout)
+        repeat {
+            if let ref = attributeValue(root, kAXFocusedUIElementAttribute) {
+                var current: AXUIElement? = (ref as! AXUIElement)
+                for _ in 0..<4 {
+                    guard let el = current else { break }
+                    if let item = find(el, matching: { $1 == name && (name == "Power" || $0 == "AXMenuItem") }) { return item }
+                    current = attributeValue(el, kAXParentAttribute).map { $0 as! AXUIElement }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.04)
+        } while Date() < until
+        return nil
     }
-
+    guard let picker = find(win, matching: { $0 == "AXPopUpButton" && ($1.hasPrefix("GPT-") || $1.hasPrefix("Default ")) }) else { throw SelectionError("Widen the ChatGPT window so the model picker is visible.") }
     let model = norm(p.model)
-    let goal = model + " " + norm(p.effort)
-    var lastError = "ChatGPT did not apply the selection. Try again."
-    for _ in 1...3 {
-        if currentLabel() == goal { return }
-        guard openMenu() else {
-            lastError = "ChatGPT did not show its model menu. Close any menus and retry."
-            continue
+    let effort = norm(p.effort)
+    let goal = model + " " + effort
+    if fullLabel(picker) == goal { return }
+    guard AXUIElementPerformAction(picker, kAXPressAction as CFString) == .success else { throw SelectionError("Could not open the ChatGPT model menu.") }
+    if !fullLabel(picker).hasPrefix(model + " ") {
+        guard let select = waitItem("Select model"), AXUIElementPerformAction(select, kAXPressAction as CFString) == .success else {
+            escapeKey(pid); throw SelectionError("ChatGPT did not show Select model.")
         }
-        if !currentLabel().hasPrefix(model + " ") {
-            let openedDirectly = pressItem("Select model")
-            guard openedDirectly || focusItem("Select model", steps: 5) else {
-                escapeKey(pid)
-                lastError = "ChatGPT did not show its model menu. Close any menus and retry."
-                continue
-            }
-            if !openedDirectly { postKey(pid, 36) }
-            let modelDeadline = Date().addingTimeInterval(2)
-            while Date() < modelDeadline && menuItem(model) == nil {
-                Thread.sleep(forTimeInterval: 0.08)
-            }
-            guard menuItem(model) != nil || waitFocusLeaves("Select model", 1.0) else {
-                escapeKey(pid)
-                lastError = "ChatGPT did not show its model menu. Close any menus and retry."
-                continue
-            }
-            let selectedDirectly = pressItem(model)
-            var found = selectedDirectly
-            for _ in 0..<14 where !found {
-                if focusedInfo().1 == model { found = true; break }
-                if focusedInfo().0 != "AXMenuItem" { break }
-                postKey(pid, 125)
-                Thread.sleep(forTimeInterval: 0.09)
-            }
-            if !found {
-                for _ in 0..<14 {
-                    if focusedInfo().1 == model { found = true; break }
-                    if focusedInfo().0 != "AXMenuItem" { break }
-                    postKey(pid, 126)
-                    Thread.sleep(forTimeInterval: 0.09)
-                }
-            }
-            guard found else {
-                escapeKey(pid)
-                let open = menuItemsWalk()
-                if open.contains(where: {$0.hasPrefix("GPT-")}) && !open.contains("Select model") {
-                    throw SelectionError("Check the model name in Settings. ChatGPT did not offer " + p.model + ".")
-                }
-                lastError = "ChatGPT did not show its model menu. Close any menus and retry."
-                continue
-            }
-            if !selectedDirectly { postKey(pid, 36) }
-            guard waitFocusBack(2.0) || menuItem("Power") != nil else {
-                escapeKey(pid)
-                lastError = "ChatGPT did not show its model menu. Close any menus and retry."
-                continue
-            }
+        guard let choice = waitItem(model), AXUIElementPerformAction(choice, kAXPressAction as CFString) == .success else {
+            escapeKey(pid); throw SelectionError("Check the model name in Settings. ChatGPT did not offer " + p.model + ".")
         }
-        if focusedInfo().1 != "Power", let power = menuItem("Power") {
-            _ = AXUIElementSetAttributeValue(power, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        }
-        guard focusPower() else {
-            escapeKey(pid)
-            lastError = "The model menu lost focus. Check ChatGPT and retry."
-            continue
-        }
-        guard isFrontmost(app), setEffort(goal) else {
-            escapeKey(pid)
-            lastError = "ChatGPT stayed on " + currentLabel() + ". Check available levels."
-            continue
-        }
-        escapeKey(pid)
-        Thread.sleep(forTimeInterval: 0.25)
-        if currentLabel() == goal { return }
-        lastError = "ChatGPT shows " + currentLabel() + "."
     }
-    if lastError.hasPrefix("ChatGPT did not show its model menu") {
-        throw SelectionError(topmostIsChat(pickerPoint, pid: pid)
-            ? lastError
-            : "Another window is covering the ChatGPT model picker. Move it and retry.")
+    guard let power = waitItem("Power") else { escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.") }
+    _ = AXUIElementSetAttributeValue(power, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    let levels = ["Light", "Medium", "High", "Extra High", "Max"]
+    let current = fullLabel(picker)
+    guard let target = levels.firstIndex(of: effort), let source = levels.indices.reversed().first(where: { current.hasSuffix(" " + levels[$0]) }) else {
+        escapeKey(pid); throw SelectionError("Check the available reasoning levels in ChatGPT.")
     }
-    throw SelectionError(lastError)
+    let direction: UInt16 = target < source ? 123 : 124
+    for _ in 0..<abs(target - source) { postKey(pid, direction); Thread.sleep(forTimeInterval: 0.06) }
+    Thread.sleep(forTimeInterval: 0.15)
+    let actual = fullLabel(picker)
+    escapeKey(pid)
+    guard actual == goal else { throw SelectionError("ChatGPT shows " + actual + ". Check available levels.") }
 }
 
 // MARK: - State
@@ -361,6 +206,8 @@ func selectPreset(_ p:Preset) throws {
     @Published var selected: Double = 0
     @Published var status = "Open a ChatGPT conversation, then choose a preset."
     @Published var busy = false
+    @Published var availableModels: [CachedModel] = []
+    func refreshModels() { availableModels = readModelCache() }
     init() {
         if let data = UserDefaults.standard.data(forKey: "presets"), let p = try? JSONDecoder().decode([Preset].self, from:data), p.count == 5 { presets = p } else { presets = defaults }
     }
@@ -491,13 +338,28 @@ struct ContentView: View {
                     ForEach(state.presets.indices, id: \.self) { i in
                         VStack(alignment: .leading) {
                             Text("Preset \(i+1)").font(.caption.bold())
-                            HStack { TextField("Model", text: $state.presets[i].model); Picker("Effort", selection: $state.presets[i].effort) { ForEach(["Light", "Medium", "High", "Extra High", "Max"], id: \.self) { Text($0) } }.labelsHidden().frame(width: 120) }
+                            HStack {
+                                Picker("Model", selection: $state.presets[i].model) {
+                                    if !state.availableModels.contains(where: { $0.pickerName == state.presets[i].model }) {
+                                        Text(state.presets[i].model + " (unavailable)").tag(state.presets[i].model)
+                                    }
+                                    ForEach(state.availableModels, id: \.pickerName) { model in
+                                        Text(model.pickerName).tag(model.pickerName)
+                                    }
+                                }.labelsHidden()
+                                Picker("Effort", selection: $state.presets[i].effort) {
+                                    ForEach(["Light", "Medium", "High", "Extra High", "Max"], id: \.self) { Text($0 == "Light" ? "Low" : $0).tag($0) }
+                                }.labelsHidden().frame(width: 120)
+                            }
                             HStack { TextField("Intelligence", text: $state.presets[i].score); TextField("Cost per task", text: $state.presets[i].cost) }
                         }
                     }
                 } }
+                if state.availableModels.isEmpty {
+                    Text("No local model list found. Open Codex to refresh it.").font(.caption).foregroundStyle(.secondary)
+                }
                 Button("Restore defaults") { state.presets = defaults }
-            }.padding(18).frame(width: 400, height: 450)
+            }.padding(18).frame(width: 400, height: 450).onAppear { state.refreshModels() }
         }
     }
 }
