@@ -145,13 +145,14 @@ func selectPreset(_ p:Preset) throws {
     ensureFront(app)
     guard let ref = attributeValue(root, kAXFocusedWindowAttribute) else { throw SelectionError("Bring the ChatGPT conversation into view and retry.") }
     let win = ref as! AXUIElement
-    func find(_ node: AXUIElement, depth: Int = 0, matching: (String, String) -> Bool) -> AXUIElement? {
+    func find(_ node: AXUIElement, depth: Int = 0, menuSearch: Bool = false, matching: (String, String) -> Bool) -> AXUIElement? {
         let role = axString(node, "AXRole")
         let label = fullLabel(node)
         if matching(role, label) { return node }
-        if depth >= 35 || role == "AXMenuBar" || label == "Chat history" { return nil }
-        for child in axChildren(node) {
-            if let found = find(child, depth: depth + 1, matching: matching) { return found }
+        if depth >= 35 || role == "AXMenuBar" || label == "Chat history" || (menuSearch && label == "Conversation") { return nil }
+        let children = axChildren(node)
+        for child in (menuSearch ? Array(children.reversed()) : children) {
+            if let found = find(child, depth: depth + 1, menuSearch: menuSearch, matching: matching) { return found }
         }
         return nil
     }
@@ -165,13 +166,13 @@ func selectPreset(_ p:Preset) throws {
                 var current: AXUIElement? = (ref as! AXUIElement)
                 for _ in 0..<4 {
                     guard let el = current else { break }
-                    if let item = find(el, matching: matches) { return item }
+                    if let item = find(el, menuSearch: true, matching: matches) { return item }
                     current = attributeValue(el, kAXParentAttribute).map { $0 as! AXUIElement }
                 }
             }
             // Electron can expose the picker as a separate popover outside the focused element's parents.
             for window in axChildren(root) where axString(window, "AXRole") != "AXMenuBar" {
-                if let item = find(window, matching: matches) { return item }
+                if let item = find(window, menuSearch: true, matching: matches) { return item }
                 if ProcessInfo.processInfo.systemUptime >= until { return nil }
             }
             Thread.sleep(forTimeInterval: 0.04)
@@ -183,9 +184,26 @@ func selectPreset(_ p:Preset) throws {
     let effort = norm(p.effort)
     let goal = model + " " + effort
     if fullLabel(picker) == goal { return }
-    guard AXUIElementPerformAction(picker, kAXPressAction as CFString) == .success else { throw SelectionError("Could not open the ChatGPT model menu.") }
-    if !fullLabel(picker).hasPrefix(model + " ") {
-        guard let select = waitItem("Select model") else {
+    let needsModel = !fullLabel(picker).hasPrefix(model + " ")
+    let firstControl = needsModel ? "Select model" : "Power"
+    var control = waitItem(firstControl, timeout: 0)
+    if control == nil {
+        _ = AXUIElementPerformAction(picker, kAXPressAction as CFString)
+        control = waitItem(firstControl, timeout: 0.3)
+    }
+    if control == nil {
+        // AXPress can report success without opening the Electron picker.
+        // Close a partial popup before making one guarded click.
+        escapeKey(pid)
+        let point = centered(picker)
+        if isFrontmost(app), topmostIsChat(point, pid: pid) {
+            pressMouse(point)
+            releaseMouse(point)
+            control = waitItem(firstControl)
+        }
+    }
+    if needsModel {
+        guard let select = control else {
             escapeKey(pid); throw SelectionError("ChatGPT did not show Select model.")
         }
         guard AXUIElementPerformAction(select, kAXPressAction as CFString) == .success else {
@@ -195,7 +213,7 @@ func selectPreset(_ p:Preset) throws {
             escapeKey(pid); throw SelectionError("Check the model name in Settings. ChatGPT did not offer " + p.model + ".")
         }
     }
-    guard let power = waitItem("Power") else { escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.") }
+    guard let power = needsModel ? waitItem("Power") : control else { escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.") }
     _ = AXUIElementSetAttributeValue(power, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     let levels = ["Light", "Medium", "High", "Extra High", "Max"]
     let current = fullLabel(picker)
