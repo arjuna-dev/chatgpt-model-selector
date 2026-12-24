@@ -11,6 +11,8 @@ Requires macOS 14 or later and Swift/Xcode Command Line Tools.
 open build/ModelSlider.app
 ```
 
-Grant ModelSlider Accessibility access in System Settings > Privacy & Security. Open ChatGPT with its model picker visible. Local ad-hoc signing can require granting permission again after rebuilding or moving the app. If the existing permission does not work, quit ModelSlider, remove its old permission entry, and add the new app bundle.
+The build requires a code-signing identity named `ModelSlider Local Code Signing` in your login keychain. You may instead set `MODEL_SLIDER_SIGNING_IDENTITY` to the name of an existing valid code-signing identity. Keep the same identity between builds: macOS associates Accessibility access with the app's signing identity.
+
+Grant the built `build/ModelSlider.app` Accessibility access in System Settings > Privacy & Security > Accessibility. Open ChatGPT with its model picker visible. If an older ModelSlider entry is enabled but access is still denied, remove that entry and add the built app again. After switching from an ad-hoc signature to a certificate, this one-time reauthorization is necessary.
 
 The utility uses Accessibility controls in ChatGPT and verifies the selected model and effort from the composer. It does not require API credentials or patch the official app.
