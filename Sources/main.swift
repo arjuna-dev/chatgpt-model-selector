@@ -72,18 +72,10 @@ func centered(_ el: AXUIElement) -> CGPoint {
     return CGPoint(x: p.x + s.width/2, y: p.y + s.height/2)
 }
 func topmostIsChat(_ point: CGPoint, pid: pid_t) -> Bool {
-    // Picker popovers sit above layer 0, so judge the first visible window
-    // front to back and ignore nearly transparent overlays.
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
-    let sorted = list.sorted { ($0[kCGWindowLayer as String] as? Int ?? 0) < ($1[kCGWindowLayer as String] as? Int ?? 0) }
-    for info in sorted {
-        guard let b = info[kCGWindowBounds as String] as? [String: CGFloat],
-              let x=b["X"], let y=b["Y"], let w=b["Width"], let h=b["Height"] else { continue }
-        guard CGRect(x:x,y:y,width:w,height:h).contains(point) else { continue }
-        if info[kCGWindowAlpha as String] as? CGFloat ?? 1 < 0.05 { continue }
-        return (info[kCGWindowOwnerPID as String] as? pid_t) == pid
-    }
-    return false
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success, let hit else { return false }
+    var owner: pid_t = 0
+    return AXUIElementGetPid(hit, &owner) == .success && owner == pid
 }
 func moveMouse(_ at: CGPoint) {
     CGEvent(mouseEventSource:nil, mouseType:.mouseMoved, mouseCursorPosition:at, mouseButton:.left)?.post(tap:.cghidEventTap)
@@ -223,35 +215,56 @@ func selectPreset(_ p:Preset) throws {
         guard let select = control else {
             escapeKey(pid); throw SelectionError("ChatGPT did not show Select model.")
         }
-        Thread.sleep(forTimeInterval: 0.1)
         try click(select)
-        // The model list expands within the same card, so search from the
-        // card container and the submenu trigger.
         let cardSeeds = [select] + ancestors(select, levels: 3)
-        guard let choice = waitItem(model, seeds: cardSeeds) else {
-            escapeKey(pid); throw SelectionError("Check the model name in Settings. ChatGPT did not offer " + p.model + ".")
+        guard let choice = waitItem(model, seeds: cardSeeds), fullLabel(choice) == model else {
+            escapeKey(pid); throw SelectionError("ChatGPT did not offer " + model + ".")
         }
-        Thread.sleep(forTimeInterval: 0.08)
-        try click(choice)
-        Thread.sleep(forTimeInterval: 0.15)
-        if fullLabel(picker) == goal { escapeKey(pid); return }
-        // The card stays open after choosing a model, so keep its container
-        // as the first place to look for the reasoning control.
+        let result = AXUIElementPerformAction(choice, kAXPressAction as CFString)
+        guard result == .success else {
+            escapeKey(pid); throw SelectionError("ChatGPT could not select " + model + ".")
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while !fullLabel(picker).hasPrefix(model + " ") && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        guard fullLabel(picker).hasPrefix(model + " ") else {
+            escapeKey(pid); throw SelectionError("ChatGPT did not confirm " + model + ".")
+        }
         powerCard = cardSeeds.last ?? select
     }
-    guard let power = needsModel ? waitItem("Power", seeds: [powerCard].compactMap { $0 }) : control else { escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.") }
-    _ = AXUIElementSetAttributeValue(power, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-    let levels = ["Light", "Medium", "High", "Extra High", "Max"]
-    let current = fullLabel(picker)
-    guard let target = levels.firstIndex(of: effort), let source = levels.indices.reversed().first(where: { current.hasSuffix(" " + levels[$0]) }) else {
-        escapeKey(pid); throw SelectionError("Check the available reasoning levels in ChatGPT.")
+    if fullLabel(picker) == goal { escapeKey(pid); return }
+    guard let power = needsModel ? waitItem("Power", seeds: [powerCard].compactMap { $0 }) : control else {
+        escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning control.")
     }
-    let direction: UInt16 = target < source ? 123 : 124
-    for _ in 0..<abs(target - source) { postKey(pid, direction); Thread.sleep(forTimeInterval: 0.06) }
-    Thread.sleep(forTimeInterval: 0.15)
-    let actual = fullLabel(picker).isEmpty ? (find(win, matching: { $0 == "AXPopUpButton" && ($1.hasPrefix("GPT-") || $1.hasPrefix("Default ")) }).map(fullLabel) ?? "") : fullLabel(picker)
+    let levels = ["Light", "Medium", "High", "Extra High", "Max"]
+    guard let target = levels.firstIndex(of: effort) else {
+        escapeKey(pid); throw SelectionError("Check the reasoning level in Settings.")
+    }
+    var pos = CGPoint.zero; var size = CGSize.zero
+    if let v = attributeValue(power, "AXPosition") { AXValueGetValue(v as! AXValue, .cgPoint, &pos) }
+    if let v = attributeValue(power, "AXSize") { AXValueGetValue(v as! AXValue, .cgSize, &size) }
+    guard size.width > 30, size.height > 0 else {
+        escapeKey(pid); throw SelectionError("ChatGPT did not show the reasoning slider.")
+    }
+    let inset = size.height / 2
+    let point = CGPoint(x: pos.x + inset + (size.width - 2 * inset) * CGFloat(target) / CGFloat(levels.count - 1), y: pos.y + size.height / 2)
+    guard isFrontmost(app), topmostIsChat(point, pid: pid) else {
+        escapeKey(pid); throw SelectionError("Could not reach the reasoning slider.")
+    }
+    moveMouse(point)
+    Thread.sleep(forTimeInterval: 0.04)
+    pressMouse(point)
+    Thread.sleep(forTimeInterval: 0.04)
+    releaseMouse(point)
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.5
+    while fullLabel(picker) != goal && ProcessInfo.processInfo.systemUptime < deadline {
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    let actual = fullLabel(picker)
     escapeKey(pid)
     guard actual == goal else { throw SelectionError("ChatGPT shows " + actual + ". Check available levels.") }
+
 }
 
 // MARK: - State
